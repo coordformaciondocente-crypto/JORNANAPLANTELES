@@ -250,6 +250,8 @@
     .slot-time { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: var(--plum); font-size: 11.5px; font-weight: 800; font-variant-numeric: tabular-nums; }
     .slot-title { display: block; width: 100%; margin: 3px 0 5px; padding: 0; border: 0; background: none; text-align: left; font-size: 12.8px; line-height: 1.32; font-weight: 750; color: var(--ink); cursor: pointer; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
     .slot-title:hover { color: var(--magenta); }
+    .slot-joint-course { margin-top: 4px; }
+    .slot-joint-course small { display: block; color: var(--muted); font-size: 10.5px; line-height: 1.3; }
     .slot-place { display: block; color: var(--muted); font-size: 11.5px; line-height: 1.35; }
     .slot-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 7px; }
     .slot-foot .seat, .slot-foot .pc { padding: 3px 8px; font-size: 10.5px; }
@@ -287,6 +289,8 @@
     .course-band h3 button { all: unset; cursor: pointer; }
     .course-band h3 button:hover { text-decoration: underline; text-underline-offset: 3px; }
     .course-band h3 button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; border-radius: 4px; }
+    .joint-course-titles { display: grid; gap: 8px; }
+    .joint-course-titles small { display: block; margin-top: 2px; font-size: 11px; font-weight: 600; opacity: .9; }
     .course-body { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px 18px; flex: 1; }
     .course-tags { display: flex; flex-wrap: wrap; gap: 6px; }
     .duration { display: inline-flex; align-items: baseline; gap: 5px; border-radius: 10px; padding: 3px 10px; background: linear-gradient(120deg, #fff2d0, #ffe4d2); color: #6b3412; font-size: 12px; font-weight: 800; }
@@ -1447,7 +1451,7 @@
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     const apiReady = () => API_URL && !API_URL.includes("PEGA_AQUI");
     const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
-    let courseIndex = new Map(), axisColor = new Map();
+    let courseIndex = new Map(), axisColor = new Map(), jointCourseGroups = new Map();
     const PC_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>';
 
     /* ---------- Utilidades ---------- */
@@ -1493,11 +1497,14 @@
     }
     function seatInfo(id) {
       const c = courseIndex.get(id);
-      if (c?.registrationEnabled === false) return { n: null, cls: "pending", text: c.enrollmentNote || "Solo consulta · inscripción no habilitada" };
-      if (state.backendOutdated) return { n: null, cls: "pending", text: `${typeof c?.capacity === "number" ? `${c.capacity} lugares programados` : "Cupo programado"} · sincronización pendiente` };
-      const n = remaining(id);
+      if (!c) return { n: 0, cls: "full", text: "Cupo no disponible" };
+      const members = coursesInJointGroup(c);
+      if (members.some((member) => member.registrationEnabled === false)) return { n: null, cls: "pending", text: c.enrollmentNote || "Solo consulta · inscripción no habilitada" };
+      const capacity = Math.min(...members.map((member) => Number(member.capacity) || 0));
+      if (state.backendOutdated) return { n: null, cls: "pending", text: `${capacity} lugares programados · sincronización pendiente` };
+      const n = Math.min(...members.map((member) => remaining(member.id)));
       if (n === 0) return { n, cls: "full", text: "Cupo lleno" };
-      if (courseStarted(c)) return { n, cls: "pending", text: "Ya comenzó" };
+      if (members.some(courseStarted)) return { n, cls: "pending", text: "Ya comenzó" };
       if (n <= 5) return { n, cls: "low", text: `Últimos ${n} lugar${n === 1 ? "" : "es"}` };
       return { n, cls: "ok", text: `${n} lugares disponibles` };
     }
@@ -1513,6 +1520,12 @@
       const c = state.catalog;
       const courses = allDisplayCourses();
       courseIndex = new Map(courses.map((x) => [x.id, x]));
+      jointCourseGroups = new Map();
+      courses.forEach((course) => {
+        if (!course.jointGroup) return;
+        if (!jointCourseGroups.has(course.jointGroup)) jointCourseGroups.set(course.jointGroup, []);
+        jointCourseGroups.get(course.jointGroup).push(course);
+      });
       const axes = [...new Set(courses.map((x) => x.axis).filter(Boolean))].sort((a, b) => a.localeCompare(b, "es"));
       axes.forEach((a, i) => axisColor.set(a, GRADS[i % GRADS.length]));
       $("#eventDates").textContent = `${longDate(c.event.startDate)} — ${longDate(c.event.endDate)}`;
@@ -1593,8 +1606,16 @@
 
     /* ---------- Agenda semanal compacta ---------- */
     function allMeetings() {
-      const out = [];
-      coursesForCampus().forEach((c) => c.meetings.forEach((m, i) => out.push({ ...m, course: c, n: i + 1, total: c.meetings.length })));
+      const out = [], joint = new Map();
+      coursesForCampus().forEach((c) => c.meetings.forEach((m, i) => {
+        if (!c.jointGroup) { out.push({ ...m, course: c, courses: [c], n: i + 1, total: c.meetings.length }); return; }
+        const key = `${c.jointGroup}:${m.date}`;
+        if (!joint.has(key)) joint.set(key, { courses: [], componentMeetings: [] });
+        const group = joint.get(key);
+        if (!group.courses.some((course) => course.id === c.id)) group.courses.push(c);
+        group.componentMeetings.push({ course: c, meeting: m });
+      }));
+      joint.forEach((group) => out.push(groupMeeting(group.courses, group.componentMeetings)));
       return out;
     }
 
@@ -1602,6 +1623,42 @@
       return [...(state.catalog?.courses || []), ...(state.catalog?.regionalEvents || [])];
     }
 
+    function coursesInJointGroup(course) {
+      return course?.jointGroup ? (jointCourseGroups.get(course.jointGroup) || [course]) : (course ? [course] : []);
+    }
+    function groupedCourses(courses) {
+      const groups = new Map();
+      courses.forEach((course) => {
+        const key = course.jointGroup ? `joint:${course.jointGroup}` : `course:${course.id}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(course);
+      });
+      return [...groups.values()];
+    }
+    function jointSelectionComplete(courses) {
+      return courses.every((course) => state.selected.has(course.id));
+    }
+    function selectedCourseGroups() {
+      const groups = [], seen = new Set();
+      state.selected.forEach((id) => {
+        if (seen.has(id)) return;
+        const course = courseIndex.get(id);
+        const members = coursesInJointGroup(course);
+        groups.push(members);
+        members.forEach((member) => seen.add(member.id));
+      });
+      return groups;
+    }
+    function groupMeeting(courses, componentMeetings) {
+      const sorted = componentMeetings.slice().sort((a, b) => a.meeting.start.localeCompare(b.meeting.start));
+      const first = sorted[0].meeting, last = sorted[sorted.length - 1].meeting;
+      return { ...first, start: sorted.reduce((t, item) => item.meeting.start < t ? item.meeting.start : t, first.start),
+        end: sorted.reduce((t, item) => item.meeting.end > t ? item.meeting.end : t, last.end),
+        course: courses[0], courses, componentMeetings: sorted };
+    }
+    function groupHours(meeting) {
+      return Math.round((mins(meeting.end) - mins(meeting.start)) / 60 * 10) / 10;
+    }
     function supportsCampus(course, campus = state.campus) {
       if (!campus) return false;
       if (Array.isArray(course.availableCampuses)) return course.availableCampuses.includes(campus);
@@ -1659,8 +1716,10 @@
       const campus = state.campus, info = CAMPUS_INFO[campus];
       if (!info) return;
       const list = coursesForCampus();
-      const pres = list.filter((c) => c.modality === "Presencial"), virt = list.filter((c) => c.modality !== "Presencial");
-      const first = (arr) => arr.flatMap((c) => c.meetings).sort((a, b) => `${a.date}${a.start}`.localeCompare(`${b.date}${b.start}`))[0];
+      const groups = groupedCourses(list);
+      const pres = groups.filter((group) => group.some((c) => c.modality === "Presencial"));
+      const virt = groups.filter((group) => group.every((c) => c.modality !== "Presencial"));
+      const first = (arr) => arr.flatMap((group) => group.flatMap((c) => c.meetings)).sort((a, b) => `${a.date}${a.start}`.localeCompare(`${b.date}${b.start}`))[0];
       const fp = first(pres), fv = first(virt);
       const close = closeDateFor(campus);
       const closed = registrationClosed(campus);
@@ -1727,22 +1786,26 @@
         const items = meets.filter((m) => m.date === iso).sort((a, b) => a.start.localeCompare(b.start) || a.course.title.localeCompare(b.course.title, "es"));
         total += items.length;
         const body = items.map((m) => {
-          const c = m.course, mine = state.selected.has(c.id), s = seatInfo(c.id), full = s.n === 0 && !mine;
-          const action = c.registrationEnabled === false
+          const c = m.course, members = m.courses || [c], joint = members.length > 1, mine = jointSelectionComplete(members), s = seatInfo(c.id), full = s.n === 0 && !mine;
+          const action = members.some((member) => member.registrationEnabled === false)
             ? ""
             : `<button class="add-btn" type="button" data-toggle="${esc(c.id)}" aria-pressed="${mine}" ${full || state.backendOutdated ? "disabled" : ""}>${state.backendOutdated ? "Actualización pendiente" : mine ? "Inscrito ✓" : full ? "Lleno" : "Inscribirme"}</button>`;
+          const courseTitles = joint ? members.map((member, i) => `<div class="slot-joint-course">
+            <button class="slot-title" type="button" data-detail="${esc(c.id)}">${esc(member.title)} (${i + 1})</button>
+            <small>${esc(member.facilitator || "")}${member.facilitator ? ` · ${esc(range(member.meetings[0]))}` : ""}</small>
+          </div>`).join("") : `<button class="slot-title" type="button" data-detail="${esc(c.id)}">${esc(c.title)}</button>`;
           return `<article class="slot ${m.modality === "Virtual" ? "is-virtual" : "is-presencial"} ${mine ? "is-mine" : ""}">
-            <span class="slot-time">${esc(range(m))}${m.total > 1 ? `<span class="multi">Sesión ${m.n} de ${m.total}</span>` : ""}</span>
-            <button class="slot-title" type="button" data-detail="${esc(c.id)}">${esc(c.title)}</button>
+            <span class="slot-time">${esc(range(m))}${joint ? `<span class="multi">Bloque conjunto · ${members.length} cursos</span>` : m.total > 1 ? `<span class="multi">Sesión ${m.n} de ${m.total}</span>` : ""}</span>
+            ${courseTitles}
             <span class="slot-place">${roomButton(m)}</span>
-            <div class="slot-foot">${seatHtml(c.id)}${pcHtml(c)}${action}</div>
+            <div class="slot-foot">${seatHtml(c.id)}${members.some((member) => member.requiresComputer) ? pcHtml({ requiresComputer: true }) : ""}${action}</div>
           </article>`;
         }).join("");
         return `<section class="day ${iso === today ? "is-today" : ""}" style="--dg:${DAY_GRADS[k % DAY_GRADS.length]}" aria-label="${esc(fmt(iso, { weekday: "long", day: "numeric", month: "long" }))}">
           <div class="day-head"><small>${esc(fmt(iso, { weekday: "long" }))}</small><strong>${dateObj(iso).getDate()} de ${esc(fmt(iso, { month: "long" }))}</strong></div><div class="day-body">${body}</div></section>`;
       }).join("");
       if (dir && !reduceMotion) { grid.classList.remove("swap"); grid.style.setProperty("--dir", `${dir * 30}px`); void grid.offsetWidth; grid.classList.add("swap"); }
-      $("#agendaCount").textContent = `${total} ${total === 1 ? "sesión" : "sesiones"} esta semana`;
+      $("#agendaCount").textContent = `${total} ${total === 1 ? "bloque" : "bloques"} esta semana`;
       const ev = (state.catalog.specialEvents || []).filter((e) => w.days.includes(e.date) || mondayOf(e.date) === w.mon);
       decorateToggles();
       $("#specialEvents").innerHTML = ev.map((e) => `<div class="event-callout"><span aria-hidden="true">★</span><span><strong>${esc(e.title)}</strong> · ${esc(fmt(e.date, { weekday: "long", day: "numeric", month: "long" }))}${e.time ? ` · ${esc(hhmm(e.time[0]))} h` : ""} · ${esc(e.room || "Teocalli")}</span></div>`).join("");
@@ -1752,20 +1815,19 @@
     function filtered() {
       const q = $("#courseSearch").value.trim().toLocaleLowerCase("es-MX");
       const axis = $("#axisFilter").value, fac = $("#facilitatorFilter").value, f = state.f;
-      return coursesForCampus().filter((c) => {
+      const matches = (c) => {
         const text = [c.title, c.axis, c.facilitator, c.pitch, c.objective].join(" ").toLocaleLowerCase("es-MX");
         const wk = f.week === "" ? true : c.meetings.some((m) => mondayOf(m.date) === state.weeks[Number(f.week)]?.mon);
         return (!axis || c.axis === axis) && (!fac || c.facilitator === fac) && (!f.mode || c.modality === f.mode) &&
-          (!f.type || displayType(c) === f.type) && (!f.nopc || !c.requiresComputer) && wk && (!q || text.includes(q)) &&
+          (!f.type || displayType(c) === f.type) && wk && (!q || text.includes(q)) &&
           (!state.roomFilter || c.meetings.some((m) => m.room === state.roomFilter));
-      });
+      };
+      return groupedCourses(coursesForCampus()).filter((members) =>
+        members.some(matches) && (!f.nopc || members.every((c) => !c.requiresComputer)));
     }
     const filtersActive = () => Boolean(state.roomFilter || $("#courseSearch").value.trim() || $("#axisFilter").value || $("#facilitatorFilter").value || Object.values(state.f).some((v) => v !== ""));
 
-    function renderCourses() {
-      const list = filtered();
-      const vis = list.slice(0, state.visible);
-      $("#courseGrid").innerHTML = vis.length ? vis.map((c, i) => {
+    function renderCourseCard(c, i) {
         const mine = state.selected.has(c.id), s = seatInfo(c.id), full = s.n === 0 && !mine;
         const action = c.registrationEnabled === false
           ? `<span class="enrollment-note">Solo consulta · sin inscripción</span>`
@@ -1781,7 +1843,36 @@
             ${c.meetings.length > 1 ? `<p class="hint" style="margin:0">Curso de ${c.meetings.length} sesiones: una sola inscripción, asiste a todas.</p>` : ""}
             <div class="course-actions">${action}<button class="detail-btn" type="button" data-detail="${esc(c.id)}">Ficha</button></div>
           </div></article>`;
-      }).join("") : `<div class="empty-note">No hay actividades con esos filtros. Prueba con otra búsqueda.</div>`;
+    }
+
+    function renderJointCourseCard(members, i) {
+      const c = members[0], mine = jointSelectionComplete(members), s = seatInfo(c.id), full = s.n === 0 && !mine;
+      const action = members.some((member) => member.registrationEnabled === false)
+        ? `<span class="enrollment-note">Solo consulta · sin inscripción</span>`
+        : `<button class="enroll" type="button" data-toggle="${esc(c.id)}" aria-pressed="${mine}" ${full || state.backendOutdated ? "disabled" : ""}>${state.backendOutdated ? "Actualización pendiente" : mine ? "Quitar bloque de mi selección" : full ? "Cupo lleno" : "Inscribirme al bloque"}</button>`;
+      const components = members.flatMap((member, index) => member.meetings.map((meeting) => ({ member, index, meeting })));
+      const block = groupMeeting(members, components.map((item) => ({ course: item.member, meeting: item.meeting })));
+      const meets = `<ul class="meetings">${components.map(({ member, index, meeting }) =>
+        `<li><b>(${index + 1}) ${esc(shortDate(meeting.date))} · ${esc(range(meeting))}</b><span>${roomButton(meeting)}</span></li>`).join("")}</ul>`;
+      return `<article class="course-card glare" data-tilt style="--i:${i % 9};--g:${axisColor.get(c.axis) || GRADS[0]}">
+        <div class="course-band"><span class="axis">${members.map((member) => esc(member.axis || "")).filter(Boolean).join(" · ")}</span>
+          <div class="joint-course-titles">${members.map((member, index) => `<div><h3><button type="button" data-detail="${esc(c.id)}">${esc(member.title)} (${index + 1})</button></h3>
+            <small>${esc(member.facilitator || "")}${member.facilitator ? ` (${index + 1})` : ""}</small></div>`).join("")}</div>
+        </div>
+        <div class="course-body">
+          <div class="course-tags">${modeTag(c)}<span class="duration"><b>${esc(groupHours(block))}</b> horas · bloque conjunto</span>${seatHtml(c.id)}${members.some((member) => member.requiresComputer) ? pcHtml({ requiresComputer: true }) : ""}</div>
+          ${members.map((member) => `<p class="course-pitch"><strong>${esc(member.title)}</strong><br>${esc(member.pitch || member.objective || "")}</p>`).join("")}
+          ${meets}
+          <p class="hint" style="margin:0">Una inscripción conjunta; cada curso conserva su asistencia y constancia.</p>
+          <div class="course-actions">${action}<button class="detail-btn" type="button" data-detail="${esc(c.id)}">Fichas del bloque</button></div>
+        </div></article>`;
+    }
+
+    function renderCourses() {
+      const list = filtered();
+      const vis = list.slice(0, state.visible);
+      $("#courseGrid").innerHTML = vis.length ? vis.map((members, i) =>
+        members.length > 1 ? renderJointCourseCard(members, i) : renderCourseCard(members[0], i)).join("") : `<div class="empty-note">No hay actividades con esos filtros. Prueba con otra búsqueda.</div>`;
       $("#catalogCount").innerHTML = !state.campus ? "Selecciona primero tu plantel para consultar la oferta." : filtersActive() ? `${list.length} ${list.length === 1 ? "actividad coincide" : "actividades coinciden"}${state.roomFilter ? ` · en ${esc(state.roomFilter)}` : ""} <button type="button" id="clearFilters">Limpiar filtros</button>` : `${list.length} actividades disponibles para ${esc(state.campus)}`;
       $("#loadMore").hidden = vis.length >= list.length;
       decorateToggles();
@@ -1800,7 +1891,8 @@
     }
     function decorateToggles() {
       $$("[data-toggle]").forEach((b) => {
-        const id = b.dataset.toggle, c = courseIndex.get(id), mine = state.selected.has(id), s = seatInfo(id), full = s.n === 0 && !mine;
+        const id = b.dataset.toggle, c = courseIndex.get(id), members = coursesInJointGroup(c), joint = members.length > 1;
+        const mine = jointSelectionComplete(members), s = seatInfo(id), full = s.n === 0 && !mine;
         const lock = mine ? "" : lockReason(c);
         b.setAttribute("aria-pressed", String(mine));
         b.disabled = !mine && (Boolean(lock) || full);
@@ -1811,9 +1903,11 @@
           b.disabled = !mine && (full || (lock && lock !== "Solo Plantel Puebla" && lock !== "No disponible en tu plantel"));
           b.textContent = lock === "Actualización pendiente" ? "Inscripción pendiente de actualizar" : lock === "Inscripción cerrada" ? "Inscripción cerrada" : lock === "Ya comenzó" ? "La conferencia ya comenzó" : mine ? "Quitar conferencia de mi selección" : full ? "Cupo lleno" : "Inscribirme a la conferencia";
         } else if (b.classList.contains("add-btn")) {
-          b.textContent = mine ? "Inscrito ✓" : full ? "Lleno" : "Inscribirme";
+          b.textContent = mine ? "Inscrito ✓" : full ? "Lleno" : joint ? "Inscribirme al bloque" : "Inscribirme";
         } else if (b.closest("#courseBody")) {
-          b.textContent = mine ? "Quitar de mi selección" : full ? "Cupo lleno" : "Inscribirme a esta actividad";
+          b.textContent = mine ? (joint ? "Quitar bloque de mi selección" : "Quitar de mi selección") : full ? "Cupo lleno" : joint ? "Inscribirme al bloque" : "Inscribirme a esta actividad";
+        } else if (joint) {
+          b.textContent = mine ? "Quitar bloque de mi selección" : full ? "Cupo lleno" : "Inscribirme al bloque";
         } else {
           b.textContent = mine ? "Inscrito ✓ (quitar)" : full ? "Cupo lleno" : "Inscribirme a esta actividad";
         }
@@ -1830,6 +1924,8 @@
     function openCourse(id) {
       const c = courseIndex.get(id);
       if (!c) return;
+      const members = coursesInJointGroup(c);
+      if (members.length > 1) { openJointCourse(members); return; }
       $("#courseHero").style.setProperty("--g", axisColor.get(c.axis) || GRADS[0]);
       $("#courseAxis").textContent = c.axis || "";
       $("#courseTitle").textContent = c.title;
@@ -1844,6 +1940,31 @@
         ${sec("Objetivo", bulletsOf(c.objective))}${sec("Temas", c.content)}${sec("Acreditación", c.accreditation)}${sec("Observaciones", c.notes)}
         ${c.requiresComputer ? `<div class="room-note"><strong>Requisito:</strong> lleva tu equipo de cómputo personal.</div>` : ""}
         <div class="dialog-actions"><button class="button button-light" type="button" data-close>Cerrar</button>${action}</div>`;
+      $("#courseBody [data-close]").addEventListener("click", () => $("#courseDialog").close());
+      decorateToggles();
+      if (!$("#courseDialog").open) $("#courseDialog").showModal();
+    }
+
+    function openJointCourse(members) {
+      const c = members[0], mine = jointSelectionComplete(members), s = seatInfo(c.id), full = s.n === 0 && !mine;
+      $("#courseHero").style.setProperty("--g", axisColor.get(c.axis) || GRADS[0]);
+      $("#courseAxis").textContent = [...new Set(members.map((member) => member.axis).filter(Boolean))].join(" · ");
+      $("#courseTitle").textContent = members.map((member, index) => `${member.title} (${index + 1})`).join(" + ");
+      $("#courseFac").textContent = `Facilitan: ${members.map((member, index) => `${member.facilitator || "Por confirmar"} (${index + 1})`).join(" · ")}`;
+      const action = members.some((member) => member.registrationEnabled === false)
+        ? `<span class="enrollment-note">Solo consulta · sin inscripción</span>`
+        : `<button class="button button-primary" type="button" data-toggle="${esc(c.id)}" aria-pressed="${mine}" ${full || state.backendOutdated ? "disabled" : ""}>${state.backendOutdated ? "Actualización pendiente" : mine ? "Quitar bloque de mi selección" : full ? "Cupo lleno" : "Inscribirme al bloque"}</button>`;
+      const sec = (title, items) => items && items.length ? `<div class="detail-section"><h4>${title}</h4><ul class="bullets">${items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul></div>` : "";
+      const meetings = members.flatMap((member, index) => member.meetings.map((meeting) =>
+        `<li><strong>(${index + 1}) ${esc(member.title)}</strong><br>${esc(member.facilitator || "")}${member.facilitator ? " · " : ""}${esc(fmt(meeting.date, { weekday: "long", day: "numeric", month: "long" }))}, de ${esc(range(meeting))} · ${roomButton(meeting)}</li>`)).join("");
+      const courses = members.map((member, index) => `<section class="detail-section">
+        <h4>Curso (${index + 1}): ${esc(member.title)}</h4>
+        ${sec("Objetivo", bulletsOf(member.objective))}${sec("Temas", member.content)}${sec("Acreditación", member.accreditation)}${sec("Observaciones", member.notes)}
+      </section>`).join("");
+      $("#courseBody").innerHTML = `<div class="course-tags">${modeTag(c)}<span class="duration"><b>${esc(groupHours(groupMeeting(members, members.flatMap((member) => member.meetings.map((meeting) => ({ course: member, meeting }))))))}</b> horas · bloque conjunto</span>${seatHtml(c.id)}${members.some((member) => member.requiresComputer) ? pcHtml({ requiresComputer: true }) : ""}</div>
+        <div class="detail-section"><h4>Bloque conjunto · una sola inscripción y cupo compartido</h4><ul class="bullets">${meetings}</ul>
+          <p class="hint">La inscripción incluye ambos cursos; cada uno conserva su registro de asistencia y constancia.</p></div>
+        ${courses}<div class="dialog-actions"><button class="button button-light" type="button" data-close>Cerrar</button>${action}</div>`;
       $("#courseBody [data-close]").addEventListener("click", () => $("#courseDialog").close());
       decorateToggles();
       if (!$("#courseDialog").open) $("#courseDialog").showModal();
@@ -1901,20 +2022,21 @@
     function toggleCourse(id, on) {
       if (on) {
         const course = courseIndex.get(id);
+        const members = coursesInJointGroup(course);
         if (!state.campus) {
           { showToast("Primero selecciona tu plantel."); $("#elige").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" }); return false; }
         }
-        if (!course || !supportsCampus(course)) { showToast("Este curso no está disponible en el plantel seleccionado."); return false; }
-        if (course.registrationEnabled === false) { showToast(/^TLAXCALA-/.test(id) ? "La inscripción presencial de Tlaxcala ya se hizo con el formulario del plantel. Consulta tu grupo en la sección de Tlaxcala." : "Esta actividad es solo de consulta; su inscripción aún no está habilitada."); return false; }
+        if (!course || members.some((member) => !supportsCampus(member))) { showToast("Este bloque no está disponible en el plantel seleccionado."); return false; }
+        if (members.some((member) => member.registrationEnabled === false)) { showToast(/^TLAXCALA-/.test(id) ? "La inscripción presencial de Tlaxcala ya se hizo con el formulario del plantel. Consulta tu grupo en la sección de Tlaxcala." : "Esta actividad es solo de consulta; su inscripción aún no está habilitada."); return false; }
         if (state.backendOutdated) { showToast("La versión de Apps Script aún no tiene sincronizados los cupos nuevos."); return false; }
         if (registrationClosed(state.campus)) { showToast(`Las inscripciones de ${state.campus} cerraron el ${closeText(state.campus)}.`); return false; }
-        if (courseStarted(course)) { showToast("Esta actividad ya comenzó; ya no admite inscripciones nuevas."); return false; }
-        if (remaining(id) === 0) { showToast("Ese curso ya no tiene lugares disponibles."); return false; }
-        const clash = conflictWith(id);
+        if (members.some(courseStarted)) { showToast("Esta actividad ya comenzó; ya no admite inscripciones nuevas."); return false; }
+        if (members.some((member) => remaining(member.id) === 0)) { showToast("Ese bloque ya no tiene lugares disponibles."); return false; }
+        const clash = members.map((member) => conflictWith(member.id)).find(Boolean);
         if (clash) { showToast(`Se traslapa con «${clash.title}», que ya elegiste.`); return false; }
-        state.selected.add(id);
-        showToast(`Agregado: ${courseIndex.get(id).title}`);
-      } else state.selected.delete(id);
+        members.forEach((member) => state.selected.add(member.id));
+        showToast(members.length > 1 ? `Agregado el bloque conjunto: ${members.map((member) => member.title).join(" + ")}` : `Agregado: ${course.title}`);
+      } else coursesInJointGroup(courseIndex.get(id)).forEach((member) => state.selected.delete(member.id));
       updateSelection();
       refreshSeatViews();
       if ($("#courseDialog").open) openCourse(id);
@@ -1922,15 +2044,18 @@
     }
 
     function updateSelection() {
-      const ids = [...state.selected];
-      $("#selectionCount").textContent = `${ids.length} ${ids.length === 1 ? "actividad seleccionada" : "actividades seleccionadas"}`;
-      $("#selectionHint").textContent = ids.length >= MIN_ACTIVITIES ? "Ya cumples el mínimo. Continúa con tus datos." : "Elige al menos una actividad para continuar.";
-      $$("#selectionMeter i").forEach((el, i) => el.classList.toggle("on", i < ids.length));
+      const groups = selectedCourseGroups();
+      $("#selectionCount").textContent = `${groups.length} ${groups.length === 1 ? "actividad seleccionada" : "actividades seleccionadas"}`;
+      $("#selectionHint").textContent = groups.length >= MIN_ACTIVITIES ? "Ya cumples el mínimo. Continúa con tus datos." : "Elige al menos una actividad para continuar.";
+      $$("#selectionMeter i").forEach((el, i) => el.classList.toggle("on", i < groups.length));
       updateStrip();
-      $("#selectedList").innerHTML = ids.length ? ids.map((id) => {
-        const c = courseIndex.get(id);
-        const when = c.meetings.map((m) => `${shortDate(m.date)} ${hhmm(m.start)}`).join(" · ") || "Autogestivo";
-        return `<div class="selected-row"><div><strong>${esc(c.title)}</strong><span>${esc(when)} · ${esc(c.modality)}</span></div><button class="remove-selection" type="button" data-remove="${esc(id)}">Quitar</button></div>`;
+      $("#selectedList").innerHTML = groups.length ? groups.map((members) => {
+        const c = members[0], joint = members.length > 1;
+        const when = joint
+          ? range(groupMeeting(members, members.flatMap((member) => member.meetings.map((meeting) => ({ course: member, meeting })))))
+          : c.meetings.map((m) => `${shortDate(m.date)} ${hhmm(m.start)}`).join(" · ") || "Autogestivo";
+        const title = joint ? members.map((member, index) => `${member.title} (${index + 1})`).join(" + ") : c.title;
+        return `<div class="selected-row"><div><strong>${esc(title)}</strong><span>${esc(when)} · ${esc(c.modality)}${joint ? " · bloque conjunto" : ""}</span></div><button class="remove-selection" type="button" data-remove="${esc(c.id)}">Quitar</button></div>`;
       }).join("") : `<span class="hint">Aún no eliges actividades. Agrégalas desde la agenda o la oferta académica.</span>`;
     }
     let regVisible = false;
@@ -2003,6 +2128,7 @@
       const quitando = state.reg.useExisting && !$("#appendActivities").checked;   // al modificar una inscripción se puede dejar la lista vacía
       if (state.selected.size < MIN_ACTIVITIES && !quitando) return invalid($("#selectedList"), "Elige al menos una actividad antes de confirmar.");
       if (!state.selected.size && quitando && !confirm("Vas a quitar todas tus actividades. Tu registro se conserva y podrás volver a elegir mientras la inscripción siga abierta. ¿Continuar?")) return;
+      if (selectedCourseGroups().some((members) => members.length > 1 && !jointSelectionComplete(members))) return invalid($("#selectedList"), "Los cursos de un bloque de Tehuacán deben seleccionarse juntos.");
       if ([...state.selected].some((id) => !supportsCampus(courseIndex.get(id)))) return invalid($("#selectedList"), "Revisa que todas las actividades seleccionadas correspondan a tu plantel.");
       if (state.backendOutdated) return invalid($("#selectedList"), "Los cupos del sitio todavía no están sincronizados con Apps Script. La coordinación debe publicar la versión actualizada.");
       if (!state.reg.useExisting && !$("#privacyConsent").checked) return invalid($("#privacyConsent"), "Acepta el aviso de uso de datos para continuar.");
@@ -2100,13 +2226,14 @@
       const p = state.reg.profile;
       const mine = new Set(p.cursosIds || []);
       if (mode === "add") {
-        const dup = [...state.selected].filter((id) => mine.has(id));
-        dup.forEach((id) => state.selected.delete(id));
-        if (dup.length) showToast("Quitamos de tu selección los cursos que ya tenías.");
+        const duplicateGroups = selectedCourseGroups().filter((members) => members.every((member) => mine.has(member.id)));
+        duplicateGroups.forEach((members) => members.forEach((member) => state.selected.delete(member.id)));
+        if (duplicateGroups.length) showToast("Quitamos de tu selección los cursos o bloques que ya tenías.");
         if (!state.selected.size) { showToast("Elige al menos un curso nuevo en la agenda o en la oferta."); $(state.mode === "oferta" ? "#oferta" : "#agenda").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" }); return; }
       } else {
         const lost = [];
         mine.forEach((id) => { if (courseIndex.has(id) && supportsCampus(courseIndex.get(id))) state.selected.add(id); else if (courseIndex.has(id)) lost.push(courseIndex.get(id).title); });
+        selectedCourseGroups().forEach((members) => members.forEach((member) => state.selected.add(member.id)));
         if (lost.length) showToast(`${lost.length} de tus actividades no se ofrecen en ${state.campus}; se quitarán si guardas.`);
       }
       updateSelection(); refreshSeatViews();
@@ -2141,7 +2268,7 @@
         btn.disabled = false; btn.firstElementChild.textContent = state.reg.useExisting ? ($("#appendActivities").checked ? "Añadir actividades" : "Guardar cambios") : "Confirmar mi inscripción";
         if (r.stats) applyStats(r.stats);
         if (r.ok) { showSuccess(r.courses || payload.courses, r.message); state.selected.clear(); updateSelection(); refreshSeatViews(); loadLiveStats(); }
-        else { (r.full || []).forEach((id) => state.selected.delete(id)); updateSelection(); refreshSeatViews(); setFormStatus(r.message || "No fue posible guardar la inscripción.", "error"); }
+        else { (r.full || []).forEach((id) => coursesInJointGroup(courseIndex.get(id)).forEach((member) => state.selected.delete(member.id))); updateSelection(); refreshSeatViews(); setFormStatus(r.message || "No fue posible guardar la inscripción.", "error"); }
       };
       // Envío con respaldo: si no llega la respuesta, se pregunta a la hoja si el folio ya quedó escrito y, si no, se reenvía una vez (el mismo folio nunca duplica).
       let retried = false;
