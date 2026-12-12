@@ -992,8 +992,17 @@
       db.people.forEach((p) => p.ids.forEach((id) => { glob[id]++; if (!scope || p.plantel === scope) loc[id]++; }));
       const porPlantel = { Puebla: 0, Tlaxcala: 0, "Tehuacán": 0 }; people.forEach((p) => porPlantel[p.plantel]++);
       const tlxOnly = scope ? 0 : 34; porPlantel.Tlaxcala += tlxOnly;
-      let cap = 0, disp = 0; const byCourse = {};
-      visible.forEach((c) => { const left = Math.max(0, c.capacity - glob[c.id]); cap += c.capacity; disp += left; byCourse[c.id] = { inscritos: scope ? loc[c.id] : glob[c.id], inscritosTotal: glob[c.id], capacidad: c.capacity, disponibles: left }; });
+      let cap = 0, disp = 0; const byCourse = {}, seatGroups = new Map();
+      visible.forEach((c) => {
+        const left = Math.max(0, c.capacity - glob[c.id]), group = c.jointGroup || c.id;
+        byCourse[c.id] = { inscritos: scope ? loc[c.id] : glob[c.id], inscritosTotal: glob[c.id], capacidad: c.capacity, disponibles: left };
+        if (!seatGroups.has(group)) seatGroups.set(group, []);
+        seatGroups.get(group).push({ capacity: c.capacity, available: left });
+      });
+      seatGroups.forEach((members) => {
+        cap += Math.min(...members.map((member) => member.capacity));
+        disp += Math.min(...members.map((member) => member.available));
+      });
       const days = {}; people.forEach((p) => { const d = days[p.registro] = days[p.registro] || { docentes: 0, cursos: 0 }; d.docentes++; d.cursos += p.ids.filter((id) => byCourse[id]).length; });
       let acc = 0; const daily = Object.keys(days).sort().map((k) => { acc += days[k].cursos; return { fecha: k, docentes: days[k].docentes, cursos: days[k].cursos, cursosAcumulados: acc, ocupacionPct: Math.round(acc * 10000 / cap) / 100 }; });
       const porDia = {}, porFranja = {}, porDivision = {}, porTipo = {}, porNumCursos = {}, porModalidad = {}; const traslapes = [];
